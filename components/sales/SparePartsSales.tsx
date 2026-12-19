@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, Search, Upload, X, Filter } from "lucide-react";
+import { Download, FileSpreadsheet, RefreshCw, Search, Upload, X, Filter } from "lucide-react";
 import * as XLSX from "xlsx";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
@@ -9,15 +9,24 @@ type SparePartRow = {
   DATE: string;
   "SALES INVOICE": string;
   "INVOICE TYPE": string;
+  "PROFORMA INVOICE"?: string;
   "CUSTOMER CODE": string;
   CUSTOMER: string;
   "PRODUCT CODE": string;
+  "PRODUCT TYPE"?: string;
   PRODUCT: string;
   "CLASSIFICATION TYPE": string;
-  "SALES ACCOUNT": string;
+  RATE?: number;
+  GROSS?: number;
+  "TOTAL DISCOUNT"?: number;
   QTY: number;
   "NET AMOUNT": number;
+  "ADV AMOUNT"?: number;
   BRANCH: string;
+  "SALES PERSON"?: string;
+  MANUFACTURE?: string;
+  "SALES ACCOUNT": string;
+  HELPER?: string;
 };
 
 type SparePartInvoice = {
@@ -29,36 +38,56 @@ type SparePartInvoice = {
   netAmount: number;
 };
 
+type PendingImport = {
+  rows: SparePartRow[];
+  duplicateInvoiceNumbers: string[];
+  replacingCount: number;
+};
+
 const DATABASE_PAGE_SIZE = 1000;
 const UPLOAD_BATCH_SIZE = 500;
 
 const textValue = (value: unknown) => value === null || value === undefined ? "" : String(value).trim();
 const numberValue = (value: unknown) => { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : 0; };
 const dateValue = (value: unknown) => {
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  const formatCalendarDate = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  if (value instanceof Date) return formatCalendarDate(value);
   if (typeof value === "number") {
     const date = XLSX.SSF.parse_date_code(value);
     if (date) return `${date.y}-${String(date.m).padStart(2, "0")}-${String(date.d).padStart(2, "0")}`;
   }
-  const parsed = value ? new Date(String(value)) : null;
-  return parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : "";
+  if (!value) return "";
+  const raw = String(value).trim();
+  const isoDate = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoDate) return `${isoDate[1]}-${String(Number(isoDate[2])).padStart(2, "0")}-${String(Number(isoDate[3])).padStart(2, "0")}`;
+  const parsed = new Date(raw);
+  return !Number.isNaN(parsed.getTime()) ? formatCalendarDate(parsed) : "";
 };
 
 const parseSpareRows = (rawRows: Record<string, unknown>[]): SparePartRow[] => rawRows
   .filter((row) => textValue(row["SALES INVOICE"] ?? row["Sales Invoice"]))
   .map((row) => ({
-    DATE: dateValue(row.DATE ?? row.Date),
+    DATE: dateValue(row.DATE ?? row.Date ?? row.date),
     "SALES INVOICE": textValue(row["SALES INVOICE"] ?? row["Sales Invoice"]),
-    "INVOICE TYPE": "Spare Parts",
+    "INVOICE TYPE": textValue(row["INVOICE TYPE"] ?? row["Invoice Type"]) || "Spare Parts",
+    "PROFORMA INVOICE": textValue(row["PROFORMA INVOICE"] ?? row["Proforma Invoice"]),
     "CUSTOMER CODE": textValue(row["CUSTOMER CODE"] ?? row["Customer Code"]),
     CUSTOMER: textValue(row.CUSTOMER ?? row["Customer name"] ?? row.Customer),
     "PRODUCT CODE": textValue(row["PRODUCT CODE"] ?? row["Product Code"]),
+    "PRODUCT TYPE": textValue(row["PRODUCT TYPE"] ?? row["Product Type"]),
     PRODUCT: textValue(row.PRODUCT ?? row.Product),
-    "CLASSIFICATION TYPE": textValue(row["CLASSIFICATION TYPE"] ?? row["Classification Type"]),
-    "SALES ACCOUNT": textValue(row["SALES ACCOUNT"] ?? row["Sales Account"] ?? row["Sales Acc"]),
+    "CLASSIFICATION TYPE": textValue(row["CLASSIFICATION TYPE"] ?? row["Classification Type"] ?? row["PRODUCT CLASSIFICATION"] ?? row["Product Classification"]),
+    RATE: numberValue(row.RATE ?? row.Rate),
+    GROSS: numberValue(row.GROSS ?? row.Gross),
+    "TOTAL DISCOUNT": numberValue(row["TOTAL DISCOUNT"] ?? row["Total Discount"]),
     QTY: numberValue(row.QTY ?? row["Qty."] ?? row.Qty),
     "NET AMOUNT": numberValue(row["NET AMOUNT"] ?? row["Net Amount"]),
+    "ADV AMOUNT": numberValue(row["ADV AMOUNT"] ?? row["Adv Amount"]),
     BRANCH: textValue(row.BRANCH ?? row.Branch),
+    "SALES PERSON": textValue(row["SALES PERSON"] ?? row["Sales Person"]),
+    MANUFACTURE: textValue(row.MANUFACTURE ?? row.Manufacture),
+    "SALES ACCOUNT": textValue(row["SALES ACCOUNT"] ?? row["Sales Account"] ?? row["Sales Acc"]) || "Spare Parts Sales",
+    HELPER: textValue(row.HELPER ?? row.Helper),
   }));
 
 const formatDate = (date: string) => date ? new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }).toUpperCase() : "-";
@@ -80,6 +109,7 @@ export default function SparePartsSales({ yearFilter = "all", monthFilter = "all
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [selectedInvoice, setSelectedInvoice] = useState<SparePartInvoice | null>(null);
 
   const deferredSearch = useDeferredValue(search);
@@ -209,6 +239,62 @@ export default function SparePartsSales({ yearFilter = "all", monthFilter = "all
     salesAccount: [...new Set(rows.map((row) => row["SALES ACCOUNT"]).filter(Boolean))].sort(),
   }), [rows]);
 
+  const downloadSampleExcel = () => {
+    const sampleHeaders = [
+      "Date", "SALES INVOICE", "Invoice Type", "PROFORMA INVOICE", "Customer Code", "Customer name",
+      "Product Code", "PRODUCT TYPE", "Product", "Qty.", "Rate", "Gross", "Total Discount", "Net Amount",
+      "ADV AMOUNT", "Branch", "SALES PERSON", "MANUFACTURE", "PRODUCT CLASSIFICATION", "Helper",
+    ];
+    const sampleRows = [sampleHeaders, new Array(sampleHeaders.length).fill("")];
+    const instructions = [
+      { FIELD: "Date", DETAILS: "Required; invoice date in YYYY-MM-DD format" },
+      { FIELD: "SALES INVOICE", DETAILS: "Required; one row per spare-part invoice item" },
+      { FIELD: "Invoice Type", DETAILS: "Use Spare Parts. Product invoices belong in the Product Sales Invoice section." },
+      { FIELD: "Customer Code", DETAILS: "Customer code from the customer catalogue" },
+      { FIELD: "Customer name", DETAILS: "Customer name" },
+      { FIELD: "Product Code", DETAILS: "Spare-part product code" },
+      { FIELD: "PRODUCT TYPE", DETAILS: "Spare-part product type" },
+      { FIELD: "Product", DETAILS: "Spare-part product name" },
+      { FIELD: "Qty.", DETAILS: "Quantity sold" },
+      { FIELD: "Rate / Gross / Total Discount", DETAILS: "Optional pricing fields; Net Amount is the imported line total" },
+      { FIELD: "Net Amount", DETAILS: "Net line amount after discount" },
+      { FIELD: "PRODUCT CLASSIFICATION", DETAILS: "Optional classification; the report also enriches this from the product catalogue by Product Code" },
+      { FIELD: "Branch", DETAILS: "Sales branch" },
+    ];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sampleRows), "Spare Parts Sales");
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(instructions), "Instructions");
+    XLSX.writeFile(workbook, "FactoryOS-Spare-Parts-Sales-Sample.xlsx");
+  };
+
+  const commitImport = async (imported: SparePartRow[], duplicateInvoiceNumbers: string[]) => {
+    if (duplicateInvoiceNumbers.length) {
+      const { error: deleteError } = await supabase
+        .from("sales_invoice_rows")
+        .delete()
+        .in("invoice_number", duplicateInvoiceNumbers)
+        .contains("row_data", { "INVOICE TYPE": "Spare Parts" });
+      if (deleteError) throw deleteError;
+    }
+
+    try {
+      for (let index = 0; index < imported.length; index += UPLOAD_BATCH_SIZE) {
+        const batch = imported.slice(index, index + UPLOAD_BATCH_SIZE);
+        setProgress(`Uploading ${Math.min(index + batch.length, imported.length).toLocaleString()} of ${imported.length.toLocaleString()} rows...`);
+        const { error: insertError } = await supabase.from("sales_invoice_rows").insert(batch.map((row) => ({ invoice_number: row["SALES INVOICE"], row_data: row })));
+        if (insertError) throw insertError;
+      }
+      const { error: summaryError } = await supabase.rpc("refresh_product_sales_summary");
+      if (summaryError) throw summaryError;
+      await loadRows();
+      setProgress("");
+      setPendingImport(null);
+    } catch (uploadError) {
+      setError(uploadError instanceof Error ? uploadError.message : "Unable to import spare parts sales data.");
+      setProgress("");
+    }
+  };
+
   const uploadFile = async (file?: File) => {
     if (!file) return;
     setUploading(true);
@@ -218,22 +304,34 @@ export default function SparePartsSales({ yearFilter = "all", monthFilter = "all
       const worksheet = workbook.Sheets[workbook.SheetNames[0]];
       if (!worksheet) throw new Error("The selected workbook has no readable worksheet.");
       const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, { defval: "" });
+      const invalidInvoiceType = raw.find((row) => {
+        const invoiceType = textValue(row["INVOICE TYPE"] ?? row["Invoice Type"]);
+        return invoiceType && invoiceType.toLowerCase() !== "spare parts";
+      });
+      if (invalidInvoiceType) throw new Error("This importer accepts only rows with INVOICE TYPE = Spare Parts.");
       const imported = parseSpareRows(raw);
       if (!imported.length) throw new Error("No spare parts invoice rows found.");
 
-      const { error: deleteError } = await supabase.from("sales_invoice_rows").delete().contains("row_data", { "INVOICE TYPE": "Spare Parts" });
-      if (deleteError) throw deleteError;
-
-      for (let index = 0; index < imported.length; index += UPLOAD_BATCH_SIZE) {
-        const batch = imported.slice(index, index + UPLOAD_BATCH_SIZE);
-        setProgress(`Uploading ${Math.min(index + batch.length, imported.length).toLocaleString()} of ${imported.length.toLocaleString()} rows...`);
-        const { error: insertError } = await supabase.from("sales_invoice_rows").insert(batch.map((row) => ({ invoice_number: row["SALES INVOICE"], row_data: row })));
-        if (insertError) throw insertError;
+      const invoiceNumbers = [...new Set(imported.map((row) => row["SALES INVOICE"]).filter(Boolean))];
+      const existingRows: { invoice_number: string | null }[] = [];
+      for (let index = 0; index < invoiceNumbers.length; index += DATABASE_PAGE_SIZE) {
+        const invoiceBatch = invoiceNumbers.slice(index, index + DATABASE_PAGE_SIZE);
+        const { data, error: existingError } = await supabase
+          .from("sales_invoice_rows")
+          .select("invoice_number, row_data")
+          .in("invoice_number", invoiceBatch)
+          .contains("row_data", { "INVOICE TYPE": "Spare Parts" });
+        if (existingError) throw existingError;
+        existingRows.push(...((data ?? []) as { invoice_number: string | null }[]));
       }
-      const { error: summaryError } = await supabase.rpc("refresh_product_sales_summary");
-      if (summaryError) throw summaryError;
-      setRows(imported);
-      setProgress("");
+
+      const duplicateInvoiceNumbers = [...new Set(existingRows.map((row) => row.invoice_number).filter((value): value is string => Boolean(value)))];
+      const replacingCount = existingRows.length;
+      if (duplicateInvoiceNumbers.length) {
+        setPendingImport({ rows: imported, duplicateInvoiceNumbers, replacingCount });
+      } else {
+        await commitImport(imported, []);
+      }
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : "Unable to import spare parts sales data.");
       setProgress("");
@@ -250,12 +348,16 @@ export default function SparePartsSales({ yearFilter = "all", monthFilter = "all
           <Upload size={17} />{uploading ? progress || "Uploading..." : "Import Excel"}
           <input type="file" accept=".xlsx,.xls" className="hidden" disabled={uploading} onChange={(event) => { void uploadFile(event.target.files?.[0]); event.currentTarget.value = ""; }} />
         </label>
+        <button type="button" onClick={downloadSampleExcel} className="flex items-center gap-2 rounded-xl border border-sky-400/25 bg-sky-400/10 px-4 py-2.5 text-sm font-medium text-sky-200 transition hover:border-sky-300/40 hover:bg-sky-400/20" title="Download the Spare Parts Sales import format">
+          <FileSpreadsheet size={17} />Sample Format<Download size={14} />
+        </button>
         <div className="relative w-full md:w-80"><Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search invoice, customer, branch..." className="w-full rounded-xl border border-white/10 bg-white/[0.04] py-2.5 pl-10 pr-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-emerald-500/50" /></div>
         <button onClick={() => setAdvancedFiltersOpen(true)} aria-label="Open filters" title="Filters" className="flex h-10 w-10 items-center justify-center rounded-xl border border-sky-400/25 bg-sky-400/10 text-sky-300 transition hover:bg-sky-400/20"><Filter size={17} /></button>
         <button onClick={() => void loadRows()} aria-label="Refresh spare parts sales" title="Refresh" className="rounded-xl border border-white/10 bg-white/[0.04] p-2.5 text-slate-400 hover:bg-white/10 hover:text-white"><RefreshCw size={17} className={loading ? "animate-spin" : ""} /></button>
       </div>
     </div>
     {error && <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">{error}</div>}
+    {pendingImport && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" onClick={() => setPendingImport(null)}><div className="w-full max-w-lg rounded-2xl border border-amber-400/25 bg-[#101c18] p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-start justify-between gap-4"><div><p className="text-xs uppercase tracking-widest text-amber-300">Duplicate invoices found</p><h2 className="mt-2 text-xl font-semibold text-white">Replace matching spare parts sales?</h2></div><button type="button" onClick={() => setPendingImport(null)} className="rounded-lg p-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label="Close confirmation"><X size={18} /></button></div><div className="mt-5 grid grid-cols-2 gap-3"><div className="rounded-xl border border-white/10 bg-white/[0.03] p-4"><p className="text-xs text-slate-500">New rows</p><p className="mt-2 text-2xl font-semibold text-emerald-300">{pendingImport.rows.length.toLocaleString()}</p></div><div className="rounded-xl border border-white/10 bg-white/[0.03] p-4"><p className="text-xs text-slate-500">Rows to replace</p><p className="mt-2 text-2xl font-semibold text-amber-300">{pendingImport.replacingCount.toLocaleString()}</p></div></div><p className="mt-4 text-sm leading-6 text-slate-300">Existing records will stay untouched except for the {pendingImport.duplicateInvoiceNumbers.length.toLocaleString()} matching invoice{pendingImport.duplicateInvoiceNumbers.length === 1 ? "" : "s"}. New invoices will be appended.</p><div className="mt-6 flex justify-end gap-3"><button type="button" onClick={() => setPendingImport(null)} className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2.5 text-sm text-slate-300 hover:bg-white/10">Cancel</button><button type="button" onClick={() => { const next = pendingImport; setUploading(true); setProgress("Replacing matching invoices..."); void commitImport(next.rows, next.duplicateInvoiceNumbers).catch((err) => setError(err instanceof Error ? err.message : "Unable to replace matching invoices.")).finally(() => setUploading(false)); }} className="rounded-xl bg-amber-400 px-4 py-2.5 text-sm font-semibold text-[#17120a] hover:bg-amber-300">Replace and import</button></div></div></div>}
     <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
       <div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Total invoices</p><p className="mt-2 text-2xl font-semibold text-white">{overview.totalInvoices.toLocaleString()}</p></div>
       <div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Total customers</p><p className="mt-2 text-2xl font-semibold text-sky-300">{overview.totalCustomers.toLocaleString()}</p></div>

@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ClipboardList, Package, Users, Search, RefreshCw, X, Upload } from "lucide-react";
+import { ClipboardList, Download, MoreVertical, Package, Users, Search, RefreshCw, X, Upload } from "lucide-react";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import * as XLSX from "xlsx";
@@ -108,8 +108,12 @@ export function Products() {
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [uploadSummary, setUploadSummary] = useState<{ rejectedCodes: string[]; successfulCount: number } | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<(ProductRecord & { salesCount: number }) | null>(null);
+  const [openProductMenu, setOpenProductMenu] = useState<string | null>(null);
+  const [productToDelete, setProductToDelete] = useState<(ProductRecord & { salesCount: number }) | null>(null);
+  const [deletingProduct, setDeletingProduct] = useState(false);
   const [editingProduct, setEditingProduct] = useState(false);
   const [savingProduct, setSavingProduct] = useState(false);
   const [search, setSearch] = useState("");
@@ -240,10 +244,63 @@ export function Products() {
     else { setEditingProduct(false); await reload(); }
     setSavingProduct(false);
   };
+  const deleteProduct = async () => {
+    if (!productToDelete) return;
+    setDeletingProduct(true); setError("");
+    const { error: deleteError } = await supabase.from("products").delete().eq("product_code", productToDelete.product_code);
+    if (deleteError) setError(deleteError.message);
+    else { setProductToDelete(null); setOpenProductMenu(null); await reload(); }
+    setDeletingProduct(false);
+  };
   const products = useMemo(() => catalogue
     .map((product) => ({ ...product, salesCount: salesCounts[product.product_code] || salesCounts[product.product_code.trim().toUpperCase()] || 0 }))
     .sort((a, b) => b.salesCount - a.salesCount || a.product_code.localeCompare(b.product_code)), [catalogue, salesCounts]);
   const filtered = products.filter((product) => `${product.product_code} ${product.product_name || ""} ${product.product_type || ""} ${product.product_classification || ""} ${product.manufacturer || ""}`.toLowerCase().includes(search.toLowerCase().trim()));
+
+  const exportProducts = async () => {
+    if (!selectedCategoryType || exporting) return;
+    setExporting(true); setError("");
+    try {
+      const allProducts: ProductRecord[] = [];
+      for (let offset = 0; ; offset += 1000) {
+        let query = supabase.from("product_catalogue_with_sales").select("*").eq("category_type", selectedCategoryType).order("sales_count", { ascending: false }).order("product_code", { ascending: true }).range(offset, offset + 999);
+        if (filters.category.length) query = query.in("category", filters.category);
+        if (filters.productClassification.length) query = query.in("product_classification", filters.productClassification);
+        if (filters.classificationType.length) query = query.in("classification_type", filters.classificationType);
+        if (filters.productType.length) query = query.in("product_type", filters.productType);
+        if (filters.manufacturer.length) query = query.in("manufacturer", filters.manufacturer);
+        const { data, error: exportError } = await query;
+        if (exportError) throw exportError;
+        const page = (data ?? []) as ProductRecord[];
+        allProducts.push(...page);
+        if (page.length < 1000) break;
+      }
+      const exportRows = allProducts.map((product) => ({
+        "Product ID": product.product_id || "",
+        "Product Code": product.product_code || "",
+        "Product Name": product.product_name || "",
+        "Category": product.category || "",
+        "Category Type": product.category_type || "",
+        "Product Classification": product.product_classification || "",
+        "Classification Type": product.classification_type || "",
+        "Product Type": product.product_type || "",
+        "Model / Part Number": product.model_part_number || "",
+        "Manufacturer": product.manufacturer || "",
+        "Description": product.description || "",
+        "Unit Price": product.unit_price ?? "",
+        "Installation Price": product.installation_price ?? "",
+        "Classification": product.classification || "",
+        "Sales Count": salesCounts[product.product_code] || salesCounts[product.product_code.trim().toUpperCase()] || 0,
+        "Updated At": product.updated_at || "",
+      }));
+      const workbook = XLSX.utils.book_new();
+      const worksheet = XLSX.utils.json_to_sheet(exportRows);
+      worksheet["!cols"] = [{ wch: 18 }, { wch: 18 }, { wch: 34 }, { wch: 18 }, { wch: 18 }, { wch: 28 }, { wch: 24 }, { wch: 20 }, { wch: 24 }, { wch: 24 }, { wch: 42 }, { wch: 14 }, { wch: 20 }, { wch: 24 }, { wch: 14 }, { wch: 24 }];
+      XLSX.utils.book_append_sheet(workbook, worksheet, selectedCategoryType.slice(0, 31));
+      XLSX.writeFile(workbook, `FactoryOS-${selectedCategoryType.replace(/\s+/g, "-")}-Products-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    } catch (exportError) { setError(exportError instanceof Error ? exportError.message : "Unable to export products."); }
+    setExporting(false);
+  };
 
   const uploadProducts = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -270,30 +327,12 @@ export function Products() {
       })).filter((product) => product.product_code);
       if (!parsedProducts.length) throw new Error("No products found. Include a PRODUCT CODE column in the Excel file.");
 
+      // Keep the last row for duplicate codes in the uploaded file. Upsert replaces
+      // any existing record with the same product code, preserving its sales links.
       const productsByCode = new Map<string, (typeof parsedProducts)[number]>();
-      const duplicateCodes = new Set<string>();
-      parsedProducts.forEach((product) => {
-        if (productsByCode.has(product.product_code)) duplicateCodes.add(product.product_code);
-        else productsByCode.set(product.product_code, product);
-      });
+      parsedProducts.forEach((product) => productsByCode.set(product.product_code, product));
+      const productsToUpload = Array.from(productsByCode.values());
 
-      const existingCodes = new Set<string>();
-      const uniqueCodes = Array.from(productsByCode.keys());
-      for (let index = 0; index < uniqueCodes.length; index += 500) {
-        const { data: existingProducts, error: existingError } = await supabase
-          .from("products")
-          .select("product_code")
-          .in("product_code", uniqueCodes.slice(index, index + 500));
-        if (existingError) throw existingError;
-        (existingProducts ?? []).forEach((product) => existingCodes.add(product.product_code));
-      }
-
-      const rejectedCodes = Array.from(new Set([...duplicateCodes, ...existingCodes])).sort();
-      const productsToUpload = Array.from(productsByCode.values()).filter(
-        (product) => !duplicateCodes.has(product.product_code) && !existingCodes.has(product.product_code)
-      );
-
-      // Append/update in manageable batches. Nothing is deleted, so uploads can be done batch-wise.
       const batchSize = 500;
       for (let index = 0; index < productsToUpload.length; index += batchSize) {
         const batch = productsToUpload.slice(index, index + batchSize);
@@ -302,7 +341,7 @@ export function Products() {
           .upsert(batch, { onConflict: "product_code" });
         if (uploadError) throw uploadError;
       }
-      setUploadSummary({ rejectedCodes, successfulCount: productsToUpload.length });
+      setUploadSummary({ rejectedCodes: [], successfulCount: productsToUpload.length });
       await reload();
     } catch (uploadError) { setError(uploadError instanceof Error ? uploadError.message : "Unable to upload products."); }
     setUploading(false);
@@ -310,7 +349,7 @@ export function Products() {
 
   if (!selectedCategoryType) return <DirectoryShell title="Products" subtitle="Choose a category type to view its product catalogue." search={search} setSearch={setSearch} loading={loading} reload={reload} error={error} icon={<Package size={18} />} showDirectoryHeader={false} extraControls={<label className={`flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-400 px-3 py-2.5 text-sm font-medium text-[#07130d] transition hover:bg-emerald-300 ${uploading ? "pointer-events-none opacity-60" : ""}`}><Upload size={16} />{uploading ? "Uploading..." : "Upload Excel"}<input type="file" accept=".xlsx,.xls" className="hidden" onChange={(event) => void uploadProducts(event)} /></label>}><div className="grid grid-cols-1 gap-5 md:grid-cols-2"><button onClick={() => void openCategory("Products")} className="group rounded-2xl border border-white/[0.08] bg-white/[0.025] p-7 text-left transition hover:border-emerald-400/40 hover:bg-emerald-400/[0.08]"><div className="mb-5 inline-flex rounded-2xl bg-emerald-500/10 p-4 text-emerald-400"><Package size={28} /></div><h3 className="text-xl font-semibold text-white">Products</h3><p className="mt-2 text-sm text-slate-500">View products and their sales order counts.</p><span className="mt-6 inline-block text-sm font-medium text-emerald-300 group-hover:text-emerald-200">Open Products →</span></button><button onClick={() => void openCategory("Spare Parts")} className="group rounded-2xl border border-white/[0.08] bg-white/[0.025] p-7 text-left transition hover:border-emerald-400/40 hover:bg-emerald-400/[0.08]"><div className="mb-5 inline-flex rounded-2xl bg-amber-500/10 p-4 text-amber-300"><Package size={28} /></div><h3 className="text-xl font-semibold text-white">Spare Parts</h3><p className="mt-2 text-sm text-slate-500">View spare parts and their sales order counts.</p><span className="mt-6 inline-block text-sm font-medium text-emerald-300 group-hover:text-emerald-200">Open Spare Parts →</span></button></div></DirectoryShell>;
 
-  return <DirectoryShell title={selectedCategoryType} subtitle="" search={search} setSearch={setSearch} loading={loading} reload={reload} error={error} icon={<Package size={18} />} showDirectoryHeader={false} extraControls={<><button onClick={() => { setSelectedCategoryType(null); setCatalogue([]); setSearch(""); setFilters(emptyProductFilters()); }} className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-sm text-slate-300 hover:bg-white/10">← Categories</button><button onClick={() => void openCategory(selectedCategoryType === "Products" ? "Spare Parts" : "Products")} className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 px-3 py-2.5 text-sm text-emerald-300 hover:bg-emerald-400/20">Switch to {selectedCategoryType === "Products" ? "Spare Parts" : "Products"}</button><label className={`flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-400 px-3 py-2.5 text-sm font-medium text-[#07130d] transition hover:bg-emerald-300 ${uploading ? "pointer-events-none opacity-60" : ""}`}><Upload size={16} />{uploading ? "Uploading..." : "Upload Excel"}<input type="file" accept=".xlsx,.xls" className="hidden" onChange={(event) => void uploadProducts(event)} /></label></>}><div className="grid grid-cols-1 gap-3 md:grid-cols-3"><div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Total products</p><p className="mt-2 text-2xl font-semibold text-white">{productOverview.total}</p></div><div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Products with zero orders</p><p className="mt-2 text-2xl font-semibold text-amber-300">{productOverview.zeroOrders}</p></div><div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Products with orders</p><p className="mt-2 text-2xl font-semibold text-emerald-300">{productOverview.withOrders}</p></div></div><div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">{([["category", "Category"], ["productClassification", "Classification"], ["classificationType", "Classification Type"], ["productType", "Product Type"], ["manufacturer", "Manufacturer"]] as Array<[keyof typeof filters, string]>).map(([name, label]) => <SearchableFilter key={name} value={filters[name]} options={filterOptions[name] || []} placeholder={label} onChange={(value) => void changeFilter(name, value)} />)}</div><DataTable headers={["Product", "Type", "Classification", "CLASS TYPE", "Code", "Manufacturer", "Sales Count"]} loading={loading} empty={!filtered.length} colSpan={7}>{filtered.map((product) => <tr key={product.product_code} onClick={() => { setSelectedProduct(product); setEditingProduct(false); }} className="cursor-pointer transition hover:bg-emerald-500/[0.04]"><td className="px-5 py-4 font-medium text-slate-200">{product.product_name || "-"}</td><td className="px-5 py-4 text-slate-400">{product.product_type || "-"}</td><td className="px-5 py-4 text-slate-400">{product.product_classification || "-"}</td><td className="px-5 py-4 text-slate-400">{product.classification_type || "-"}</td><td className="px-5 py-4 text-xs text-slate-500">{product.product_code}</td><td className="px-5 py-4 text-slate-400">{product.manufacturer || "-"}</td><td className="px-5 py-4 text-right font-medium tabular-nums text-white">{product.salesCount}</td></tr>)}</DataTable>{hasMore && <div className="flex justify-center"><button onClick={() => void loadProductPage(catalogue.length, true)} disabled={loadingMore} className="rounded-xl border border-white/10 bg-white/[0.04] px-5 py-2.5 text-sm text-slate-300 hover:bg-white/10 disabled:opacity-60">{loadingMore ? "Loading..." : "Load more products"}</button></div>}{selectedProduct && <ProductDetailsDrawerV2 product={selectedProduct} editing={editingProduct} saving={savingProduct} onClose={() => setSelectedProduct(null)} onEdit={() => setEditingProduct((current) => !current)} onSave={() => void saveSelectedProduct()} onChange={updateSelectedProduct} />}{uploadSummary && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4" onClick={() => setUploadSummary(null)}><div className="max-h-[80vh] w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-[#102019] shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between border-b border-white/10 px-5 py-4"><div><h3 className="text-lg font-semibold text-white">Product upload result</h3><p className="mt-1 text-xs text-slate-500">Existing and duplicate product codes were rejected.</p></div><button onClick={() => setUploadSummary(null)} className="rounded-lg p-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label="Close upload result"><X size={18} /></button></div><div className="grid grid-cols-2 gap-3 p-5"><div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-4"><p className="text-xs text-slate-400">Successful</p><p className="mt-1 text-2xl font-semibold text-emerald-300">{uploadSummary.successfulCount}</p></div><div className="rounded-xl border border-amber-400/20 bg-amber-400/10 p-4"><p className="text-xs text-slate-400">Rejected</p><p className="mt-1 text-2xl font-semibold text-amber-300">{uploadSummary.rejectedCodes.length}</p></div></div><div className="max-h-80 overflow-y-auto px-5 pb-5"><p className="mb-2 text-sm font-medium text-white">Rejected product codes</p>{uploadSummary.rejectedCodes.length ? <div className="grid grid-cols-2 gap-2 text-xs text-slate-300">{uploadSummary.rejectedCodes.map((code) => <div key={code} className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2">{code}</div>)}</div> : <p className="text-sm text-emerald-300">No products were rejected.</p>}</div></div></div>}</DirectoryShell>;
+  return <DirectoryShell title={selectedCategoryType} subtitle="" search={search} setSearch={setSearch} loading={loading} reload={reload} error={error} icon={<Package size={18} />} showDirectoryHeader={false} extraControls={<><button onClick={() => { setSelectedCategoryType(null); setCatalogue([]); setSearch(""); setFilters(emptyProductFilters()); }} className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-sm text-slate-300 hover:bg-white/10">← Categories</button><button onClick={() => void openCategory(selectedCategoryType === "Products" ? "Spare Parts" : "Products")} className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 px-3 py-2.5 text-sm text-emerald-300 hover:bg-emerald-400/20">Switch to {selectedCategoryType === "Products" ? "Spare Parts" : "Products"}</button><button onClick={() => void exportProducts()} disabled={exporting || loading} className="flex items-center gap-2 rounded-xl border border-sky-400/25 bg-sky-400/10 px-3 py-2.5 text-sm font-medium text-sky-200 transition hover:bg-sky-400/20 disabled:cursor-wait disabled:opacity-60"><Download size={16} />{exporting ? "Exporting..." : "Export Excel"}</button><label className={`flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-400 px-3 py-2.5 text-sm font-medium text-[#07130d] transition hover:bg-emerald-300 ${uploading ? "pointer-events-none opacity-60" : ""}`}><Upload size={16} />{uploading ? "Uploading..." : "Upload Excel"}<input type="file" accept=".xlsx,.xls" className="hidden" onChange={(event) => void uploadProducts(event)} /></label></>}><div className="grid grid-cols-1 gap-3 md:grid-cols-3"><div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Total products</p><p className="mt-2 text-2xl font-semibold text-white">{productOverview.total}</p></div><div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Products with zero orders</p><p className="mt-2 text-2xl font-semibold text-amber-300">{productOverview.zeroOrders}</p></div><div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5"><p className="text-xs text-slate-500">Products with orders</p><p className="mt-2 text-2xl font-semibold text-emerald-300">{productOverview.withOrders}</p></div></div><div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">{([["category", "Category"], ["productClassification", "Classification"], ["classificationType", "Classification Type"], ["productType", "Product Type"], ["manufacturer", "Manufacturer"]] as Array<[keyof typeof filters, string]>).map(([name, label]) => <SearchableFilter key={name} value={filters[name]} options={filterOptions[name] || []} placeholder={label} onChange={(value) => void changeFilter(name, value)} />)}</div><DataTable headers={["Product", "Type", "Classification", "CLASS TYPE", "Code", "Manufacturer", "Sales Count", "Action"]} loading={loading} empty={!filtered.length} colSpan={8}>{filtered.map((product) => <tr key={product.product_code} onClick={() => { setSelectedProduct(product); setEditingProduct(false); }} className="cursor-pointer transition hover:bg-emerald-500/[0.04]"><td className="px-5 py-4 font-medium text-slate-200">{product.product_name || "-"}</td><td className="px-5 py-4 text-slate-400">{product.product_type || "-"}</td><td className="px-5 py-4 text-slate-400">{product.product_classification || "-"}</td><td className="px-5 py-4 text-slate-400">{product.classification_type || "-"}</td><td className="px-5 py-4 text-xs text-slate-500">{product.product_code}</td><td className="px-5 py-4 text-slate-400">{product.manufacturer || "-"}</td><td className="px-5 py-4 text-right font-medium tabular-nums text-white">{product.salesCount}</td><td className="relative px-3 py-2 text-right" onClick={(event) => event.stopPropagation()}><button type="button" onClick={() => setOpenProductMenu((current) => current === product.product_code ? null : product.product_code)} className="rounded-lg p-2 text-slate-500 transition hover:bg-white/10 hover:text-white" aria-label={`Actions for ${product.product_name || product.product_code}`}><MoreVertical size={18} /></button>{openProductMenu === product.product_code && <div className="absolute right-3 top-12 z-30 w-40 rounded-xl border border-white/10 bg-[#102019] p-1 text-left shadow-2xl"><button type="button" onClick={() => { setProductToDelete(product); setOpenProductMenu(null); }} className="flex w-full items-center rounded-lg px-3 py-2.5 text-sm text-red-300 transition hover:bg-red-400/10 hover:text-red-200">Delete product</button></div>}</td></tr>)}</DataTable>{hasMore && <div className="flex justify-center"><button onClick={() => void loadProductPage(catalogue.length, true)} disabled={loadingMore} className="rounded-xl border border-white/10 bg-white/[0.04] px-5 py-2.5 text-sm text-slate-300 hover:bg-white/10 disabled:opacity-60">{loadingMore ? "Loading..." : "Load more products"}</button></div>}{selectedProduct && <ProductDetailsDrawerV2 product={selectedProduct} editing={editingProduct} saving={savingProduct} onClose={() => setSelectedProduct(null)} onEdit={() => setEditingProduct((current) => !current)} onSave={() => void saveSelectedProduct()} onChange={updateSelectedProduct} />}{uploadSummary && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4" onClick={() => setUploadSummary(null)}><div className="max-h-[80vh] w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-[#102019] shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between border-b border-white/10 px-5 py-4"><div><h3 className="text-lg font-semibold text-white">Product upload result</h3><p className="mt-1 text-xs text-slate-500">Matching product codes replace existing records. Duplicate upload rows use the last row.</p></div><button onClick={() => setUploadSummary(null)} className="rounded-lg p-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label="Close upload result"><X size={18} /></button></div><div className="grid grid-cols-2 gap-3 p-5"><div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-4"><p className="text-xs text-slate-400">Successful</p><p className="mt-1 text-2xl font-semibold text-emerald-300">{uploadSummary.successfulCount}</p></div><div className="rounded-xl border border-amber-400/20 bg-amber-400/10 p-4"><p className="text-xs text-slate-400">Rejected</p><p className="mt-1 text-2xl font-semibold text-amber-300">{uploadSummary.rejectedCodes.length}</p></div></div><div className="max-h-80 overflow-y-auto px-5 pb-5"><p className="mb-2 text-sm font-medium text-white">Rejected product codes</p>{uploadSummary.rejectedCodes.length ? <div className="grid grid-cols-2 gap-2 text-xs text-slate-300">{uploadSummary.rejectedCodes.map((code) => <div key={code} className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2">{code}</div>)}</div> : <p className="text-sm text-emerald-300">No products were rejected.</p>}</div></div></div>}{productToDelete && <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4" onClick={() => setProductToDelete(null)}><div className="w-full max-w-md rounded-2xl border border-red-400/20 bg-[#102019] p-6 shadow-2xl" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true" aria-label="Delete product confirmation"><div className="mb-4 flex items-start justify-between gap-4"><div><p className="text-xs uppercase tracking-[0.18em] text-red-300">Delete product</p><h3 className="mt-2 text-lg font-semibold text-white">{productToDelete.product_name || productToDelete.product_code}</h3></div><button type="button" onClick={() => setProductToDelete(null)} className="rounded-lg p-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label="Close delete confirmation"><X size={18} /></button></div><p className="text-sm leading-6 text-slate-400">This removes the product catalogue record. Existing sales invoice history will remain unchanged.</p><div className="mt-6 flex justify-end gap-2"><button type="button" onClick={() => setProductToDelete(null)} className="rounded-xl border border-white/10 px-4 py-2.5 text-sm text-slate-300 hover:bg-white/10">Cancel</button><button type="button" onClick={() => void deleteProduct()} disabled={deletingProduct} className="rounded-xl bg-red-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-400 disabled:cursor-wait disabled:opacity-60">{deletingProduct ? "Deleting..." : "Delete product"}</button></div></div></div>}</DirectoryShell>;
 }
 
 function LegacySalesTeam() {

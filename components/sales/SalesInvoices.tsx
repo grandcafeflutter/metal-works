@@ -88,6 +88,12 @@ type Invoice = {
   products: SalesRow[];
 };
 
+type PendingImport = {
+  rows: SalesRow[];
+  duplicateInvoiceNumbers: string[];
+  replacingCount: number;
+};
+
 const PAGE_SIZE = 100;
 const DATABASE_PAGE_SIZE = 1000;
 const UPLOAD_BATCH_SIZE = 500;
@@ -158,7 +164,8 @@ function SearchableFilter({ options, value, placeholder, onChange }: { options: 
 }
 
 const dateValue = (value: unknown): string => {
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  const formatCalendarDate = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  if (value instanceof Date) return formatCalendarDate(value);
 
   if (typeof value === "number") {
     const date = XLSX.SSF.parse_date_code(value);
@@ -170,10 +177,11 @@ const dateValue = (value: unknown): string => {
   }
 
   if (value) {
-    const parsed = new Date(String(value));
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed.toISOString().slice(0, 10);
-    }
+    const raw = String(value).trim();
+    const isoDate = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (isoDate) return `${isoDate[1]}-${String(Number(isoDate[2])).padStart(2, "0")}-${String(Number(isoDate[3])).padStart(2, "0")}`;
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) return formatCalendarDate(parsed);
   }
 
   return "";
@@ -335,6 +343,7 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
   const [error, setError] = useState("");
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState("");
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [isExportingOverviewPdf, setIsExportingOverviewPdf] = useState(false);
 
   useEffect(() => {
@@ -378,7 +387,7 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
       const productCodes = [
         ...new Set(
           savedRows
-            .map((row) => String(row["PRODUCT CODE"] ?? "").trim().toUpperCase())
+            .map((row) => String(row["PRODUCT CODE"] ?? "").trim())
             .filter(Boolean)
         ),
       ];
@@ -412,14 +421,14 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
         const product = productMap.get(
           String(row["PRODUCT CODE"] ?? "").trim().toUpperCase()
         );
-        if (!product) return row;
+        if (!product) return { ...row, "CLASSIFICATION TYPE": "Unspecified" };
 
         return {
           ...row,
           "PRODUCT CLASSIFICATION":
             row["PRODUCT CLASSIFICATION"] || product.product_classification || "",
           "CLASSIFICATION TYPE":
-            row["CLASSIFICATION TYPE"] || product.classification_type || "",
+            product.classification_type || "Unspecified",
           "PRODUCT TYPE": row["PRODUCT TYPE"] || product.product_type || "",
           MANUFACTURER: row.MANUFACTURER || product.manufacturer || "",
         };
@@ -795,47 +804,21 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
     page * PAGE_SIZE
   );
 
-  const handleImport = async (file?: File) => {
-    if (!file) return;
-
-    setError("");
-    setIsImporting(true);
-    setImportProgress("Reading Excel file...");
+  const commitImport = async (importedRows: SalesRow[], duplicateInvoiceNumbers: string[]) => {
+    const invoiceNumbers = [...new Set(duplicateInvoiceNumbers)];
+    if (invoiceNumbers.length) {
+      for (let index = 0; index < invoiceNumbers.length; index += DATABASE_PAGE_SIZE) {
+        const invoiceBatch = invoiceNumbers.slice(index, index + DATABASE_PAGE_SIZE);
+        const { error: deleteError } = await supabase
+          .from("sales_invoice_rows")
+          .delete()
+          .in("invoice_number", invoiceBatch)
+          .not("row_data->>INVOICE TYPE", "eq", "Spare Parts");
+        if (deleteError) throw deleteError;
+      }
+    }
 
     try {
-      const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { cellDates: true });
-      const worksheet = workbook.Sheets[workbook.SheetNames[0]];
-
-      if (!worksheet) {
-        throw new Error("The selected workbook has no readable worksheet.");
-      }
-
-      const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(
-        worksheet,
-        { defval: "" }
-      );
-
-      const importedRows = parseRows(raw);
-
-      if (!importedRows.length) {
-        throw new Error(
-          "No sales invoice records found. Please check the Excel column headings."
-        );
-      }
-
-      const { error: deleteError } = await supabase
-        .from("sales_invoice_rows")
-        .delete()
-        .not("row_data->>INVOICE TYPE", "eq", "Spare Parts");
-      if (deleteError) throw deleteError;
-
-      const { error: customerDeleteError } = await supabase
-        .from("customers")
-        .delete()
-        .not("customer_code", "is", null);
-      if (customerDeleteError) throw customerDeleteError;
-
       for (let index = 0; index < importedRows.length; index += UPLOAD_BATCH_SIZE) {
         const batch = importedRows.slice(index, index + UPLOAD_BATCH_SIZE);
         setImportProgress(`Uploading ${Math.min(index + batch.length, importedRows.length).toLocaleString()} of ${importedRows.length.toLocaleString()} rows...`);
@@ -860,17 +843,69 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
 
       const { error: customerInsertError } = await supabase
         .from("customers")
-        .insert(Array.from(customers.values()));
+        .upsert(Array.from(customers.values()), { onConflict: "customer_code" });
       if (customerInsertError) throw customerInsertError;
 
-      setRows(importedRows);
+      const importedInvoiceNumbers = new Set(importedRows.map((row) => row["SALES INVOICE"]));
+      setRows((current) => [
+        ...current.filter((row) => !importedInvoiceNumbers.has(row["SALES INVOICE"])),
+        ...importedRows,
+      ]);
       setPage(1);
       setSelectedInvoice(null);
       setImportProgress("");
+      setPendingImport(null);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Unable to import this file."
       );
+      setImportProgress("");
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handleImport = async (file?: File) => {
+    if (!file) return;
+
+    setError("");
+    setIsImporting(true);
+    setImportProgress("Checking Excel file...");
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { cellDates: true });
+      const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+
+      if (!worksheet) throw new Error("The selected workbook has no readable worksheet.");
+
+      const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, { defval: "" });
+      const importedRows = parseRows(raw);
+      if (!importedRows.length) throw new Error("No sales invoice records found. Please check the Excel column headings.");
+
+      const invoiceNumbers = [...new Set(importedRows.map((row) => row["SALES INVOICE"]).filter(Boolean))];
+      const existingRows: { invoice_number: string | null }[] = [];
+      for (let index = 0; index < invoiceNumbers.length; index += DATABASE_PAGE_SIZE) {
+        const invoiceBatch = invoiceNumbers.slice(index, index + DATABASE_PAGE_SIZE);
+        const { data, error: existingError } = await supabase
+          .from("sales_invoice_rows")
+          .select("invoice_number, row_data")
+          .in("invoice_number", invoiceBatch)
+          .not("row_data->>INVOICE TYPE", "eq", "Spare Parts");
+        if (existingError) throw existingError;
+        existingRows.push(...((data ?? []) as { invoice_number: string | null }[]));
+      }
+
+      const duplicateInvoiceNumbers = [...new Set(existingRows.map((row) => row.invoice_number).filter((value): value is string => Boolean(value)))];
+      const replacingCount = existingRows.length;
+      setImportProgress("");
+      if (duplicateInvoiceNumbers.length) {
+        setPendingImport({ rows: importedRows, duplicateInvoiceNumbers, replacingCount });
+      } else {
+        await commitImport(importedRows, []);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to import this file.");
       setImportProgress("");
     } finally {
       setIsImporting(false);
@@ -1234,6 +1269,16 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
           </label>
 
           <button
+            type="button"
+            onClick={downloadSampleExcel}
+            className="flex items-center gap-2 rounded-xl border border-sky-400/25 bg-sky-400/10 px-4 py-2.5 text-sm font-medium text-sky-200 transition hover:border-sky-300/40 hover:bg-sky-400/20"
+            title="Download the Excel format used by Product Sales Invoice import"
+          >
+            <FileSpreadsheet size={17} />
+            Sample Format
+          </button>
+
+          <button
             onClick={() => setOverviewOpen(true)}
             className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm font-medium text-emerald-300 transition hover:bg-emerald-500/20"
           >
@@ -1270,6 +1315,29 @@ export default function SalesInvoicesPage({ yearFilter = "all", monthFilter = "a
       {error && (
         <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
           {error}
+        </div>
+      )}
+
+      {pendingImport && (
+        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" onClick={() => setPendingImport(null)}>
+          <div className="w-full max-w-lg rounded-2xl border border-amber-400/25 bg-[#101c18] p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-xs uppercase tracking-widest text-amber-300">Duplicate invoices found</p>
+                <h2 className="mt-2 text-xl font-semibold text-white">Replace matching product sales?</h2>
+              </div>
+              <button type="button" onClick={() => setPendingImport(null)} className="rounded-lg p-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label="Close confirmation"><X size={18} /></button>
+            </div>
+            <div className="mt-5 grid grid-cols-2 gap-3">
+              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4"><p className="text-xs text-slate-500">New rows</p><p className="mt-2 text-2xl font-semibold text-emerald-300">{pendingImport.rows.length.toLocaleString()}</p></div>
+              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4"><p className="text-xs text-slate-500">Rows to replace</p><p className="mt-2 text-2xl font-semibold text-amber-300">{pendingImport.replacingCount.toLocaleString()}</p></div>
+            </div>
+            <p className="mt-4 text-sm leading-6 text-slate-300">Existing records will stay untouched except for the {pendingImport.duplicateInvoiceNumbers.length.toLocaleString()} matching invoice{pendingImport.duplicateInvoiceNumbers.length === 1 ? "" : "s"}. New invoices will be appended.</p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button type="button" onClick={() => setPendingImport(null)} className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2.5 text-sm text-slate-300 hover:bg-white/10">Cancel</button>
+              <button type="button" onClick={() => { const next = pendingImport; setIsImporting(true); setImportProgress("Replacing matching invoices..."); void commitImport(next.rows, next.duplicateInvoiceNumbers).catch((err) => setError(err instanceof Error ? err.message : "Unable to replace matching invoices.")).finally(() => setIsImporting(false)); }} className="rounded-xl bg-amber-400 px-4 py-2.5 text-sm font-semibold text-[#17120a] hover:bg-amber-300">Replace and import</button>
+            </div>
+          </div>
         </div>
       )}
 
