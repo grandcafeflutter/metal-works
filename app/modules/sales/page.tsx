@@ -8,6 +8,7 @@ import Customers from "../../../components/sales/Customers";
 import { Orders, Products } from "../../../components/sales/SalesDirectories";
 import SalesTeamTabbed from "../../../components/sales/SalesTeamTabbed";
 import SparePartsSales from "../../../components/sales/SparePartsSales";
+import SalesReturns from "../../../components/sales/SalesReturns";
 import { createSupabaseBrowserClient } from "../../../lib/supabase/client";
 import {
   LayoutDashboard,
@@ -46,6 +47,7 @@ const navigation = [
   { id: "sales-team", label: "Sales Team", icon: Users },
   { id: "sales-invoice", label: "Product Sales Invoice", icon: FileText },
   { id: "spare-parts-sales", label: "Spare Parts Sales", icon: FileText },
+  { id: "sales-return", label: "Sales Return", icon: FileText },
   { id: "proforma-invoice", label: "Proforma Invoice", icon: FileCheck },
   { id: "customers", label: "Customers", icon: Users },
   { id: "payments", label: "Payments", icon: Wallet },
@@ -201,7 +203,7 @@ export default function SalesModulePage() {
             <div className="rounded-2xl border border-white/[0.07] bg-white/[0.025] p-5"><div className="flex items-center justify-between"><div><h3 className="font-semibold">Recent Product Sales</h3><p className="mt-1 text-xs text-slate-500">Latest product-sales invoices</p></div><button onClick={() => navigate("sales-invoice")} className="text-xs font-medium text-emerald-400 hover:text-emerald-300">View invoices</button></div>{overviewError ? <p className="mt-6 text-sm text-red-300">Unable to load overview data.</p> : overviewLoading ? <p className="mt-6 text-sm text-slate-500">Loading product sales...</p> : overview.recent.length ? <div className="mt-5 divide-y divide-white/[0.06]">{overview.recent.map((invoice) => <div key={invoice.number} className="flex items-center justify-between gap-4 py-3"><div className="min-w-0"><p className="truncate font-medium text-emerald-300">{invoice.number}</p><p className="mt-1 truncate text-xs text-slate-500">{invoice.customer || "Unspecified"}{invoice.salesperson ? ` · ${invoice.salesperson}` : ""}</p></div><p className="whitespace-nowrap text-sm font-medium text-white">{overviewMoney(invoice.net)}</p></div>)}</div> : <div className="flex min-h-36 flex-col items-center justify-center text-center"><Activity size={23} className="mb-3 text-slate-600" /><p className="text-sm text-slate-400">No product sales found</p><p className="mt-1 text-xs text-slate-600">Import product sales invoices to view activity.</p></div>}</div>
           </div>}
           {activeMenu === "sales-invoice" && <SalesInvoices yearFilter={yearFilter} monthFilter={monthFilter} />}
-          {activeMenu === "spare-parts-sales" && <SparePartsSales yearFilter={yearFilter} monthFilter={monthFilter} />}
+          {activeMenu === "spare-parts-sales" && <SparePartsSales yearFilter={yearFilter} monthFilter={monthFilter} />}{activeMenu === "sales-return" && <SalesReturns yearFilter={yearFilter} monthFilter={monthFilter} />}
           {activeMenu === "proforma-invoice" && <ProformaInvoices />}
           {activeMenu === "customers" && <Customers yearFilter={yearFilter} monthFilter={monthFilter} />}
           {activeMenu === "orders" && <Orders />}

@@ -14,6 +14,26 @@ create index if not exists sales_invoice_rows_invoice_number_idx
 create index if not exists sales_invoice_rows_created_at_idx
   on public.sales_invoice_rows (created_at);
 
+-- Sales returns are intentionally stored separately from sales invoices.
+create table if not exists public.sales_return_rows (
+  id uuid primary key default gen_random_uuid(),
+  return_number text not null,
+  row_data jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists sales_return_rows_return_number_idx
+  on public.sales_return_rows (return_number);
+
+create index if not exists sales_return_rows_created_at_idx
+  on public.sales_return_rows (created_at);
+
+create index if not exists sales_return_rows_product_code_idx
+  on public.sales_return_rows ((row_data ->> 'PRODUCT CODE'));
+
+create index if not exists sales_return_rows_row_data_gin_idx
+  on public.sales_return_rows using gin (row_data);
+
 create table if not exists public.customers (
   customer_code text primary key,
   customer_name text not null,
@@ -211,6 +231,7 @@ as $$
 $$;
 
 alter table public.sales_invoice_rows enable row level security;
+alter table public.sales_return_rows enable row level security;
 
 -- Access is intentionally limited to signed-in users. The app's demo login
 -- must be connected to Supabase Auth before reads/writes are enabled.
@@ -238,6 +259,13 @@ alter table public.products enable row level security;
 drop policy if exists "Public app can manage sales rows" on public.sales_invoice_rows;
 create policy "Public app can manage sales rows"
   on public.sales_invoice_rows for all
+  to anon, authenticated
+  using (true)
+  with check (true);
+
+drop policy if exists "Public app can manage sales returns" on public.sales_return_rows;
+create policy "Public app can manage sales returns"
+  on public.sales_return_rows for all
   to anon, authenticated
   using (true)
   with check (true);
